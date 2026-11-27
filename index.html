@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>نبض CIRQA المباشر</title>
+<style>
+  :root { --bg:#0f1115; --card:#181b22; --fg:#e8eaf0; --muted:#8a90a0; --accent:#ff4d6d; --ok:#3ddc97; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system, "SF Arabic", "Segoe UI", Tahoma, sans-serif; background:var(--bg); color:var(--fg); }
+  main { max-width:900px; margin:0 auto; padding:24px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:14px; margin-bottom:20px; }
+  .row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+  button { background:var(--accent); color:#fff; border:0; border-radius:10px; padding:12px 20px; font-size:16px; cursor:pointer; font-family:inherit; }
+  button.secondary { background:#2a2f3a; }
+  button:disabled { opacity:.4; cursor:default; }
+  .status { color:var(--muted); font-size:14px; }
+  .status.on { color:var(--ok); }
+  .hero { display:flex; align-items:baseline; gap:10px; margin:28px 0 8px; }
+  .bpm { font-size:96px; font-weight:700; line-height:1; font-variant-numeric:tabular-nums; }
+  .unit { font-size:22px; color:var(--muted); }
+  .heart { font-size:40px; color:var(--accent); transition:transform .12s; }
+  .heart.beat { transform:scale(1.3); }
+  .zone { font-size:15px; padding:4px 10px; border-radius:999px; background:#2a2f3a; display:inline-block; }
+  .stats { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:20px 0; }
+  .stat { background:var(--card); border-radius:12px; padding:14px; }
+  .stat b { display:block; font-size:26px; font-variant-numeric:tabular-nums; }
+  .stat span { color:var(--muted); font-size:13px; }
+  canvas { width:100%; height:240px; background:var(--card); border-radius:12px; display:block; }
+  .warn { background:#3a2a12; color:#ffcf7a; padding:12px 14px; border-radius:10px; font-size:14px; margin-bottom:16px; display:none; }
+  .help { color:var(--muted); font-size:13px; line-height:1.8; margin-top:24px; }
+  @media (max-width:600px){ .stats{grid-template-columns:repeat(2,1fr);} .bpm{font-size:72px;} }
+</style>
+</head>
+<body>
+<main>
+  <h1>نبض القلب المباشر — Garmin CIRQA</h1>
+  <div class="sub">اتصال مباشر بالسوار عبر البلوتوث، بدون إنترنت وبدون حساب Garmin</div>
+
+  <div class="warn" id="warn"></div>
+
+  <div class="row">
+    <button id="connect">اتصال بالسوار</button>
+    <button id="disconnect" class="secondary" disabled>قطع الاتصال</button>
+    <button id="export" class="secondary" disabled>تنزيل CSV</button>
+    <span class="status" id="status">غير متصل</span>
+  </div>
+
+  <div class="hero">
+    <span class="heart" id="heart">♥</span>
+    <span class="bpm" id="bpm">--</span>
+    <span class="unit">نبضة/دقيقة</span>
+  </div>
+  <span class="zone" id="zone">—</span>
+
+  <div class="stats">
+    <div class="stat"><b id="min">--</b><span>أدنى</span></div>
+    <div class="stat"><b id="avg">--</b><span>متوسط</span></div>
+    <div class="stat"><b id="max">--</b><span>أعلى</span></div>
+    <div class="stat"><b id="dur">00:00</b><span>مدة الجلسة</span></div>
+  </div>
+
+  <canvas id="chart"></canvas>
+
+  <div class="help">
+    <b>قبل الاتصال:</b> في تطبيق Garmin Connect ← الأجهزة ← CIRQA ← الصحة والعافية ← <b>بث نبض القلب</b> (Broadcast Heart Rate) وفعّله.<br>
+    افتح الصفحة في <b>Chrome</b> (Safari لا يدعم Web Bluetooth). أقفل البلوتوث مؤقتًا عن أي تطبيق آخر متصل بالبث (Zwift وغيره).<br>
+    عمرك لحساب المناطق: <input id="age" type="number" value="35" min="10" max="99" style="width:60px;background:#2a2f3a;color:#fff;border:0;border-radius:6px;padding:4px 6px;">
+  </div>
+</main>
+
+<script>
+const HR_SERVICE = 'heart_rate';
+const HR_MEASUREMENT = 'heart_rate_measurement';
+const WINDOW_SEC = 300; // آخر 5 دقائق في الرسم
+
+const $ = id => document.getElementById(id);
+let device = null, samples = [], startTime = null, timer = null;
+
+if (!navigator.bluetooth) {
+  $('warn').style.display = 'block';
+  $('warn').textContent = 'هذا المتصفح لا يدعم Web Bluetooth. افتح الصفحة في Google Chrome على الماك.';
+  $('connect').disabled = true;
+} else if (!window.isSecureContext) {
+  $('warn').style.display = 'block';
+  $('warn').textContent = 'لازم تفتح الصفحة من http://localhost وليس كملف مباشرة.';
+}
+
+function parseHR(dv) {
+  const flags = dv.getUint8(0);
+  return (flags & 0x01) ? dv.getUint16(1, true) : dv.getUint8(1);
+}
+
+function zoneFor(bpm) {
+  const maxHR = 220 - (+$('age').value || 35);
+  const p = bpm / maxHR;
+  if (p < 0.5) return ['راحة', '#2a2f3a'];
+  if (p < 0.6) return ['المنطقة 1 — خفيف جدًا', '#2b4a6f'];
+  if (p < 0.7) return ['المنطقة 2 — خفيف', '#2f6f4f'];
+  if (p < 0.8) return ['المنطقة 3 — متوسط', '#7a6a1f'];
+  if (p < 0.9) return ['المنطقة 4 — عالي', '#8a4a1f'];
+  return ['المنطقة 5 — أقصى', '#8a1f2f'];
+}
+
+function onHR(e) {
+  const bpm = parseHR(e.target.value);
+  if (!bpm) return;
+  const t = Date.now();
+  samples.push({ t, bpm });
+  $('bpm').textContent = bpm;
+  const [label, color] = zoneFor(bpm);
+  $('zone').textContent = label; $('zone').style.background = color;
+  const vals = samples.map(s => s.bpm);
+  $('min').textContent = Math.min(...vals);
+  $('max').textContent = Math.max(...vals);
+  $('avg').textContent = Math.round(vals.reduce((a,b)=>a+b,0) / vals.length);
+  $('heart').classList.add('beat'); setTimeout(() => $('heart').classList.remove('beat'), 120);
+  draw();
+}
+
+function draw() {
+  const c = $('chart'), dpr = window.devicePixelRatio || 1;
+  const w = c.clientWidth, h = c.clientHeight;
+  c.width = w * dpr; c.height = h * dpr;
+  const ctx = c.getContext('2d'); ctx.scale(dpr, dpr);
+  ctx.clearRect(0, 0, w, h);
+  const now = Date.now();
+  const pts = samples.filter(s => now - s.t <= WINDOW_SEC * 1000);
+  if (pts.length < 2) return;
+  const vals = pts.map(p => p.bpm);
+  const lo = Math.max(30, Math.min(...vals) - 10), hi = Math.max(...vals) + 10;
+  const pad = 30;
+  ctx.fillStyle = '#8a90a0'; ctx.font = '11px sans-serif'; ctx.strokeStyle = '#262a33';
+  for (let i = 0; i <= 4; i++) {
+    const v = lo + (hi - lo) * i / 4, y = h - pad/2 - (h - pad) * i / 4;
+    ctx.beginPath(); ctx.moveTo(pad, y); ctx.lineTo(w, y); ctx.stroke();
+    ctx.fillText(Math.round(v), 2, y + 4);
+  }
+  ctx.strokeStyle = '#ff4d6d'; ctx.lineWidth = 2; ctx.beginPath();
+  pts.forEach((p, i) => {
+    const x = pad + (w - pad) * (1 - (now - p.t) / (WINDOW_SEC * 1000));
+    const y = h - pad/2 - (h - pad) * (p.bpm - lo) / (hi - lo);
+    i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+  });
+  ctx.stroke();
+}
+
+function tick() {
+  if (!startTime) return;
+  const s = Math.floor((Date.now() - startTime) / 1000);
+  $('dur').textContent = `${String(Math.floor(s/60)).padStart(2,'0')}:${String(s%60).padStart(2,'0')}`;
+  draw();
+}
+
+function setConnected(on, name) {
+  $('status').textContent = on ? `متصل: ${name}` : 'غير متصل';
+  $('status').classList.toggle('on', on);
+  $('connect').disabled = on;
+  $('disconnect').disabled = !on;
+  $('export').disabled = samples.length === 0 && !on;
+}
+
+async function connect() {
+  try {
+    $('status').textContent = 'جاري البحث…';
+    device = await navigator.bluetooth.requestDevice({ filters: [{ services: [HR_SERVICE] }] });
+    device.addEventListener('gattserverdisconnected', () => {
+      setConnected(false); $('status').textContent = 'انقطع الاتصال — اضغط اتصال من جديد';
+    });
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(HR_SERVICE);
+    const ch = await service.getCharacteristic(HR_MEASUREMENT);
+    ch.addEventListener('characteristicvaluechanged', onHR);
+    await ch.startNotifications();
+    if (!startTime) startTime = Date.now();
+    clearInterval(timer); timer = setInterval(tick, 1000);
+    setConnected(true, device.name || 'CIRQA');
+  } catch (err) {
+    $('status').textContent = err.name === 'NotFoundError'
+      ? 'ما تم اختيار جهاز. تأكد أن بث النبض مفعّل في Garmin Connect.'
+      : 'خطأ: ' + err.message;
+  }
+}
+
+$('connect').onclick = connect;
+$('disconnect').onclick = () => { if (device?.gatt.connected) device.gatt.disconnect(); };
+$('export').onclick = () => {
+  const csv = 'time,bpm\n' + samples.map(s => `${new Date(s.t).toISOString()},${s.bpm}`).join('\n');
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+  a.download = `cirqa-hr-${new Date().toISOString().slice(0,16).replace(/[:T]/g,'-')}.csv`;
+  a.click();
+};
+window.addEventListener('resize', draw);
+</script>
+</body>
+</html>
